@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pytest
 from PIL import Image
+
+# Importing torch in a fresh process can take most of a minute on a busy machine.
+SUBPROCESS_TIMEOUT = 180
 
 
 def make_solid_image(

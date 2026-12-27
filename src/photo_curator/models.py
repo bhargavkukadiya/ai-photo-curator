@@ -25,7 +25,7 @@ def get_deepface():
         from deepface import DeepFace
 
         return DeepFace
-    except (ImportError, ValueError, RuntimeError, OSError) as exc:
+    except Exception as exc:  # Version clashes also raise TypeError, AttributeError, ...
         logger.warning(
             "DeepFace could not initialize; emotion scoring disabled: %s", exc
         )

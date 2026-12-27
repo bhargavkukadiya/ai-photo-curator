@@ -35,14 +35,14 @@
 ## ✨ Features
 
 - 🎯 **Multi-Signal AI Quality Engine**:
-  - **Technical Quality (40%)**: Standardized Laplacian variance for edge sharpness plus normalized luminance exposure.
+  - **Technical Quality (40%)**: Laplacian variance for edge sharpness, measured at one common size, plus normalized luminance exposure.
   - **Aesthetic Quality (40%)**: Batched OpenAI CLIP (`ViT-B/32`) cosine similarity scored against a configurable semantic reference prompt (`--ref_text`).
   - **Facial Emotion Detection (20%, optional)**: DeepFace facial analysis to prioritize genuine smiles and joy in group and portrait photos.
 - ⚡ **Vectorized Burst-Shot Deduplication**: Selected embeddings are kept unit-normalized in one preallocated matrix, so each candidate costs a single matrix-vector product when suppressing redundant burst shots by cosine similarity (`--dedup_threshold`).
 - 🛡️ **Two-Phase Transactional Commit**:
   - Isolated temporary staging (`.curator_stage_*`) with automatic rollback on errors.
   - Non-destructive JSON manifest tracking (`.curator_manifest.json`) and untracked-file protection.
-  - Exclusive-create fallback (`O_CREAT | O_EXCL`) for filesystems without hard links, preserving original file metadata (`copystat`).
+  - Exclusive-create fallback (`O_CREAT | O_EXCL` reservation, then rename) for filesystems without hard links such as exFAT and FAT32, without copying any photo twice.
 - 💾 **Memory-Efficient Batch Ingestion**: Downsamples photos after decode to a 1024px maximum edge. The retained PIL RGB and OpenCV BGR pixel buffers use at most ~6.29 MB per image (~201 MB for a batch of 32), excluding model memory and temporary allocations.
 - 🚀 **Hardware Accelerated**: Explicit device selection for Apple Silicon (`mps`), NVIDIA GPUs (`cuda`), and multi-core `cpu`.
 - 📊 **Actionable Dry-Run & CSV Previews**: Use `--dryrun` to export rankings with explicit status annotations (`Selected`, `Duplicate_Suppressed`, `Rank_Cutoff`) before copying. Normal runs export the CSV after the album commit.
@@ -60,6 +60,7 @@ The default weights are 40% technical, 40% aesthetic, and 20% emotion when the e
 flowchart TD
     %% Ingestion Stage
     RAW["📸 Raw Photo Collection<br/>JPG, PNG, WebP, HEIC"] --> DISCOVERY["Recursive Discovery<br/>Exclude Output & Earlier Nested Albums"]
+    DISCOVERY -- "Album locked or unusable" --> REJECT
     DISCOVERY --> RESIZE["Decode & Orient<br/>Then Downscale to 1024px Max Edge"]
 
     %% Scoring Stage
@@ -83,13 +84,13 @@ flowchart TD
     SELECT --> DRYRUN{"Dry run?"}
     DRYRUN -- "Yes" --> CSV
     DRYRUN -- "No" --> LOCK["Exclusive Album Lock<br/>Atomic .*.curator.lock"]
-    LOCK -- "Contended" --> REJECT["Reject Overlapping Writer<br/>Fail Fast Before Reading"]
+    LOCK -- "Contended" --> REJECT["Reject Overlapping Writer<br/>Checked Before Scoring & Copying"]
     LOCK -- "Acquired" --> STAGE["Two-Phase Staging<br/>Isolate in .curator_stage_*/"]
     STAGE --> BACKUP["Backup Previous Album<br/>Tracked Photos & Both Manifests"]
-    BACKUP --> COMMIT["Publish Each Photo<br/>Hard Link / Exclusive Stream Copy"]
+    BACKUP --> COMMIT["Publish Each Photo<br/>Hard Link / Exclusive Reserve & Rename"]
 
     COMMIT --> MANIFEST["Publish New Manifest<br/>No-Clobber Creation"]
-    BACKUP -. "On Error / Ctrl-C" .-> ROLLBACK["Attempt Rollback<br/>Retain Backups if Recovery Is Incomplete"]
+    BACKUP -. "On Error / Ctrl-C / SIGTERM" .-> ROLLBACK["Attempt Rollback<br/>Retain Backups if Recovery Is Incomplete"]
     COMMIT -. "On Error / Ctrl-C" .-> ROLLBACK
     MANIFEST -. "On Error / Ctrl-C" .-> ROLLBACK
 
@@ -155,6 +156,8 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -e .
 ```
 
+PyTorch 2.14+ publishes wheels for macOS 14 or later on Apple Silicon, Linux (x86_64 and ARM64), and Windows x86_64. Intel Macs, older macOS versions, and Windows on ARM cannot install the current dependencies.
+
 Python 3.11 or later is required. Older Python dependency branches have been removed so installations can use patched image decoders and ML backends.
 
 After installation, the `ai-photo-curator` CLI command and the backwards-compatible `photo-curator` alias are available while that environment is active. You can also run `python -m photo_curator` or the legacy `python album_selector.py` from the checkout.
@@ -177,7 +180,7 @@ pip install -e ".[all,dev]"
 
 DeepFace initializes only when emotion scoring is enabled. Expected backend initialization failures disable emotion scoring and rebalance the remaining weights. Real facial analysis may download additional DeepFace model weights on first use.
 
-DeepFace 0.0.102+ runs on TensorFlow, PyTorch, or ONNX Runtime and, unless told otherwise, picks the first one installed in that order. The `emotion` extra installs TensorFlow (through `keras` and `tf-keras`, a ~546 MiB wheel), so emotion scoring runs on TensorFlow. To use another installed backend, set `DEEPFACE_BACKEND_ENGINE` to `pytorch` (PyTorch is a core dependency) or `onnx` (ONNX Runtime comes with DeepFace). The test suite covers only the default backend, and an unrecognized value disables emotion scoring.
+DeepFace 0.0.102+ runs on TensorFlow, PyTorch, or ONNX Runtime and, unless told otherwise, picks the first one installed in that order. The `emotion` extra installs TensorFlow (through `keras` and `tf-keras`; roughly 230–610 MiB depending on the platform), so emotion scoring runs on TensorFlow. To use another installed backend, set `DEEPFACE_BACKEND_ENGINE` to `pytorch` (PyTorch is a core dependency) or `onnx` (ONNX Runtime comes with DeepFace). The test suite covers only the default backend, and an unrecognized value disables emotion scoring.
 
 ### Option 3: Reproduce the Dependency Lock
 
@@ -187,7 +190,7 @@ uv sync --frozen
 uv run --frozen ai-photo-curator --help
 ```
 
-For optional backends, add `--extra emotion --extra heic` to both `uv sync` and `uv run`. A pip installation uses the version constraints in `pyproject.toml`; the frozen uv commands use the exact versions in `uv.lock`.
+For optional backends, add `--extra emotion --extra heic` to both `uv sync` and `uv run`. A pip installation uses the version constraints in `pyproject.toml`; the frozen uv commands use the exact versions in `uv.lock`, which supports Python 3.11.5 and later.
 
 <a id="upgrading-an-existing-environment"></a>
 
@@ -254,20 +257,20 @@ ai-photo-curator \
   --dryrun
 ```
 
-Historical sample scores from [sample_scores.csv](sample_scores.csv), with selection statuses illustrating the five-photo target above. Scores can vary with the model, dependency versions, and hardware; the checked-in CSV contains component scores without a `Status` column.
+Sample scores from [sample_scores.csv](sample_scores.csv), with selection statuses illustrating the five-photo target above. The technical scores come from the current code; the aesthetic scores were recorded with an earlier release. Scores can vary with the model, dependency versions, and hardware; the checked-in CSV contains component scores without a `Status` column.
 
 | Photo | Total Score | Technical | Aesthetic | Emotion | Status |
 |---|---|---|---|---|---|
-| `city_night.jpg` | **0.6832** | 0.9774 | 0.3889 | 0.0000 | `Selected` |
-| `beach_sunset.jpg` | **0.6787** | 0.9836 | 0.3737 | 0.0000 | `Selected` |
-| `ocean.jpg` | **0.6478** | 0.9604 | 0.3351 | 0.0000 | `Selected` |
-| `mountain.jpg` | **0.6374** | 0.9360 | 0.3387 | 0.0000 | `Selected` |
-| `flower.jpg` | **0.6303** | 0.8938 | 0.3668 | 0.0000 | `Selected` |
-| `forest.jpg` | **0.6159** | 0.8542 | 0.3775 | 0.0000 | `Rank_Cutoff` |
-| `bright_field.jpg` | **0.6081** | 0.8396 | 0.3765 | 0.0000 | `Rank_Cutoff` |
-| `dark_alley.jpg` | **0.4870** | 0.6433 | 0.3308 | 0.0000 | `Rank_Cutoff` |
-| `portrait.jpg` | **0.4526** | 0.5598 | 0.3455 | 0.0000 | `Rank_Cutoff` |
-| `blurry_abstract.jpg` | **0.3825** | 0.3549 | 0.4102 | 0.0000 | `Rank_Cutoff` |
+| `river.jpg` | **0.6832** | 0.9775 | 0.3889 | 0.0000 | `Selected` |
+| `fjord.jpg` | **0.6786** | 0.9835 | 0.3737 | 0.0000 | `Selected` |
+| `mountain.jpg` | **0.6374** | 0.9362 | 0.3387 | 0.0000 | `Selected` |
+| `forest.jpg` | **0.5715** | 0.7656 | 0.3775 | 0.0000 | `Selected` |
+| `waterfall.jpg` | **0.5384** | 0.7003 | 0.3765 | 0.0000 | `Selected` |
+| `castle.jpg` | **0.5073** | 0.6795 | 0.3351 | 0.0000 | `Rank_Cutoff` |
+| `flower.jpg` | **0.4944** | 0.6220 | 0.3668 | 0.0000 | `Rank_Cutoff` |
+| `vulture.jpg` | **0.4272** | 0.5235 | 0.3308 | 0.0000 | `Rank_Cutoff` |
+| `portrait.jpg` | **0.4035** | 0.4616 | 0.3455 | 0.0000 | `Rank_Cutoff` |
+| `jellyfish.jpg` | **0.3602** | 0.3102 | 0.4102 | 0.0000 | `Rank_Cutoff` |
 
 ---
 
@@ -289,7 +292,7 @@ ai-photo-curator \
 ```
 
 > [!TIP]
-> When `--no_deepface` is passed or emotion scoring is unavailable, the remaining weights are renormalized to sum to 1, so the composite score stays within `[0.0, 1.0]` without a disabled signal dragging it down.
+> When `--no_deepface` is passed or DeepFace is missing or cannot be initialized, the remaining weights are renormalized to sum to 1, so the composite score stays within `[0.0, 1.0]` without a disabled signal dragging it down. While emotion scoring is active, a photo without a detected face, or whose analysis fails, scores 0 for emotion and keeps that weight.
 
 ### Hardware Acceleration
 
@@ -341,7 +344,7 @@ ai-photo-curator --input ./travel --output ./album --ref_text "stunning architec
 
 `--target` and `--batch_size` must be positive integers. Weights must be finite and non-negative, with at least one positive active weight. `--dedup_threshold` must be finite and within `[0.0, 1.0]`; `1.0` also suppresses identical embeddings despite cosine roundoff. The requested device must be available.
 
-The output cannot equal or contain the input directory. An output nested inside the input is allowed and excluded from discovery. Earlier albums nested inside the input (directories holding `.curator_manifest.json` or `.curator_manifest.txt`) are also skipped, so their copies do not compete with the originals; an input that is itself an album is still scanned. An existing nonempty output requires `--overwrite` for a copy run. Preview destinations must not be directories, symlinks, source-photo aliases, manifest filenames, or supported image filenames. Reports are exported after the album commit, so an export failure does not undo a successfully copied album.
+The output cannot equal or contain the input directory, however its name is spelled on a case-insensitive filesystem. An output nested inside the input is allowed and excluded from discovery. Earlier albums nested inside the input (directories holding `.curator_manifest.json` or `.curator_manifest.txt`) are also skipped, so their copies do not compete with the originals; an input that is itself an album is still scanned. macOS `._*` sidecar files are ignored, and folders that cannot be read are skipped with a warning. An existing nonempty output requires `--overwrite` for a copy run; files the operating system adds by itself, such as `.DS_Store`, do not count. A locked, unwritable, or invalid album is reported before scoring starts. Preview destinations must not be directories, the output path itself, symlinks, source-photo aliases, manifest or album lock names, or supported image filenames. Reports are exported after the copy step, so an export failure does not undo a successfully copied album. If copying fails, the report is still written so the scores are not lost, `Selected` then means chosen rather than copied, and the command exits with status 1.
 
 ---
 
@@ -353,9 +356,9 @@ When `--preview_csv <filename>.csv` is passed, Photo Curator writes a structured
 
 | Column | Type | Example | Description |
 |---|:---:|:---:|---|
-| `Path` | `str` | `photos/sunset.jpg` | Source photo path; relative or absolute according to `--input`. Formula-like paths receive a leading apostrophe. |
+| `Path` | `str` | `photos/sunset.jpg` | Source photo path; relative or absolute according to `--input`. Formula-like paths receive a leading apostrophe, and bytes that are not valid Unicode are written as backslash escapes. |
 | `TotalScore` | `float` | `0.6786` | Normalized composite quality score `[0.0000, 1.0000]`. |
-| `Technical` | `float` | `0.9836` | Sharpness (Laplacian variance) + balanced exposure score. |
+| `Technical` | `float` | `0.9836` | Sharpness (Laplacian variance, with every photo resized to a 1024px maximum edge) + balanced exposure score. |
 | `Aesthetic` | `float` | `0.3737` | Rescaled CLIP cosine similarity against `--ref_text`. |
 | `Emotion` | `float` | `0.0000` | Average happiness score across detected faces `[0.0, 1.0]`. |
 | `Status` | `str` | `Selected` | Selection outcome: `Selected`, `Duplicate_Suppressed`, or `Rank_Cutoff`. |
@@ -374,7 +377,7 @@ When `--preview_csv <filename>.csv` is passed, Photo Curator writes a structured
 | **PNG** | `.png` | Pillow | RGB/RGBA (alpha discarded) and normalized unsigned 16-bit grayscale |
 | **WebP** | `.webp` | Pillow | Lossy and lossless WebP support |
 | **BMP** | `.bmp` | Pillow | Standard uncompressed bitmaps |
-| **TIFF** | `.tiff`, `.tif` | Pillow | RGB and 8-bit grayscale; unsigned 16-bit grayscale is normalized. Signed/32-bit integer and floating-point grayscale are skipped. |
+| **TIFF** | `.tiff`, `.tif` | Pillow | RGB and 8-bit grayscale; unsigned 16-bit grayscale (including WhiteIsZero) is normalized. Signed/32-bit integer and floating-point grayscale are skipped. |
 | **HEIC / HEIF** | `.heic`, `.heif` | Pillow with the `pillow-heif` plugin | Requires `pip install -e ".[heic]"` |
 
 Pillow decodes every format and applies EXIF orientation; OpenCV never decodes files and only receives the resulting 8-bit BGR array for scoring. Alpha channels are discarded during RGB conversion, so transparent areas are scored by their stored color values, which are often black. Copies preserve the original source bytes. Discovery uses the listed extensions, and decoding also checks the content format. For multi-frame inputs, the first frame is used for scoring.
@@ -387,14 +390,14 @@ Pillow decodes every format and applies EXIF orientation; OpenCV never decodes f
 
 Photo Curator enforces strict filesystem integrity guarantees:
 
-1. **Staged Commit**: Files are copied into an isolated temporary folder (`.curator_stage_<random suffix>`). Only after every file is staged are they published to the destination folder via atomic hard links or `O_CREAT | O_EXCL` exclusive stream copy.
-2. **Rollback & Recovery**: Transaction intent is recorded before filesystem changes, including backup renames and file publication. Errors and Ctrl-C trigger rollback. If restoration would overwrite a concurrent file, ownership is uncertain, or rollback is interrupted, recovery backups are retained. SIGKILL and power loss cannot run rollback. Files become visible individually; this is not an atomic album snapshot for concurrent readers.
+1. **Staged Commit**: Files are copied into an isolated temporary folder (`.curator_stage_<random suffix>`). Only after every file is staged are they published to the destination folder via atomic hard links. On filesystems without hard links the name is reserved with `O_CREAT | O_EXCL` and the staged file is renamed over the reservation, so an album needs free space for one extra copy, not two. Photo names that become too long for the filesystem once numbered are shortened.
+2. **Rollback & Recovery**: Transaction intent is recorded before filesystem changes, including backup renames and file publication. Errors, Ctrl-C, SIGTERM, and SIGHUP (closing the terminal) trigger rollback. If restoration would overwrite a concurrent file, ownership is uncertain, or rollback is interrupted, recovery backups are retained. SIGKILL and power loss cannot run rollback. Files become visible individually; this is not an atomic album snapshot for concurrent readers.
 3. **Path Traversal Protection**: Manifest entries are strictly checked against directory escape (`..`, `/`).
-4. **Symlink Rejection**: Manifests and tracked entries reject symlinks to prevent symlink clobbering attacks.
+4. **Symlink Rejection**: Manifests and tracked entries reject symlinks to prevent symlink clobbering attacks. Album photos you have locked in Finder are never replaced; the run stops and names the file. Locks on source photos (such as protected camera files) are not carried into the album.
 5. **Untracked File Safety**: Photo and manifest publication use no-clobber operations. `--overwrite` permits reuse of a nonempty album and replacement of tracked files; it does not permit clobbering untracked photo destinations. The output directory must remain under the caller’s control during a run; the lock coordinates curator processes, not arbitrary external writers.
-6. **Exclusive Album Writes**: An atomic lock directory beside the album (`.<album-name>.curator.lock`) rejects overlapping writers before manifest inspection. It is removed after success, failure, or Ctrl-C. After SIGKILL or a crash, confirm no writer is running and inspect any `.curator_backup_*` recovery directories before manually removing an abandoned lock.
+6. **Exclusive Album Writes**: An atomic lock directory beside the album (`.<album-name>.curator.lock`) rejects overlapping writers before manifest inspection. If the parent directory is not writable, as with the top level of an external drive, the lock is `.curator.lock` inside the album. It is checked before scoring and again before copying, and removed after success, failure, Ctrl-C, SIGTERM, or SIGHUP. After SIGKILL or a crash, confirm no writer is running and inspect any `.curator_backup_*` recovery directories before manually removing an abandoned lock.
 
-CSV reports are staged before publication. Existing reports require `--overwrite`; symlinks and source-photo aliases are rejected. Allowed replacement swaps the directory entry instead of truncating the existing inode, preserving any other hard links and keeping the replaced report's permission bits; new reports get the usual umask-based permissions. Formula-like path cells are prefixed with an apostrophe for spreadsheet safety. Reports are written after successful photo copying, so `--preview_csv ./album/scores.csv` works for a fresh album without `--overwrite`. With `--dryrun`, the CSV is written without copying photos.
+CSV reports are staged before publication. Existing reports require `--overwrite`; symlinks and source-photo aliases are rejected. Allowed replacement swaps the directory entry instead of truncating the existing inode, preserving any other hard links and keeping the replaced report's permission bits; new reports get the usual umask-based permissions. Formula-like path cells are prefixed with an apostrophe for spreadsheet safety. Reports are written after the copy step, so `--preview_csv ./album/scores.csv` works for a fresh album without `--overwrite`. With `--dryrun`, the CSV is written without copying photos.
 
 ---
 
@@ -420,7 +423,7 @@ uv run --frozen --extra dev pytest -vv
 
 Core tests mock ML inference and require no GPU or model downloads. Optional backend smoke tests run when the corresponding extras are installed.
 
-CI tests the locked core on Ubuntu with Python 3.11–3.13 and on macOS/Windows with Python 3.12. Each core job first fails if `uv.lock` is out of date with `pyproject.toml` (`uv lock --check`), and also builds and smoke-tests the wheel and both console commands. A separate Ubuntu/Python 3.12 job installs the emotion and HEIC extras. The security job audits every distinct registry package/version in the lockfile. See [CONTRIBUTING.md](CONTRIBUTING.md) for matching local commands.
+CI tests the locked core on Ubuntu with Python 3.11–3.13 and on macOS/Windows with Python 3.12. Each core job first fails if `uv.lock` is out of date with `pyproject.toml` (`uv lock --check`), and also builds the source archive and wheel and smoke-tests the wheel and both console commands. A lint job runs Ruff and mypy. A separate Ubuntu/Python 3.12 job installs the emotion and HEIC extras. The security job audits every distinct registry package/version in the lockfile, also once a week. See [CONTRIBUTING.md](CONTRIBUTING.md) for matching local commands.
 
 ---
 

@@ -5,13 +5,39 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # New advisories appear without any change to this repository.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# On Windows the default shell reports only the last command of a step, which
+# would hide a failing test run behind a successful build.
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Lint and type-check
+        run: |
+          python -m pip install --upgrade uv
+          uv sync --frozen --extra dev
+          uv run --frozen --extra dev ruff check .
+          uv run --frozen --extra dev mypy
+
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -32,14 +58,23 @@ jobs:
           python -m pip install --upgrade uv
           uv lock --check
           uv sync --frozen --extra dev --python "${{ matrix.python-version }}"
-      - name: Run tests and validate the wheel
+      - name: Run tests
+        run: uv run --frozen --extra dev pytest -v
+      - name: Build the source archive, and the wheel from it
+        run: uv build
+      - name: Validate the wheel
+        run: uv run --frozen --extra dev python scripts/check_wheel.py
+      - name: Run the legacy test entrypoint from the source archive
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
-          uv run --frozen --extra dev pytest -v
-          uv build --wheel
-          uv run --frozen --extra dev python scripts/check_wheel.py
+          mkdir sdist
+          tar -xzf dist/*.tar.gz -C sdist --strip-components=1
+          cd sdist
+          ../.venv/bin/python -m pytest test_album_selector.py -q
 
   optional-backends:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -53,6 +88,7 @@ jobs:
 
   security:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

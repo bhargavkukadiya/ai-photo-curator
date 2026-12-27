@@ -15,11 +15,11 @@ For upgrades from 1.0.x, follow [Upgrading an Existing Environment](README.md#up
 
 ## Security Architecture & Design Principles
 
-Photo Curator handles user filesystem assets and executes deep learning inference. The following describes version 2.0.0 and the current source tree, including the fixes listed in the [2.0.0 release notes](CHANGELOG.md#200---2026-10-24). Those fixes must not be assumed to exist in older release artifacts.
+Photo Curator handles user filesystem assets and executes deep learning inference. The following describes the current source tree, including the fixes listed under [Unreleased](CHANGELOG.md#unreleased) and in the [2.0.0 release notes](CHANGELOG.md#200---2026-10-24). Those fixes must not be assumed to exist in older release artifacts.
 
 1. **Transactional Two-Phase Commit (`copy_top_images`)**:
-   - New images and manifest entries are prepared in a private staging directory (`.curator_stage_*`). Publication uses no-clobber hard links where available; the fallback creates final files exclusively and streams their data. Readers can see individual files before the manifest commit; the album is not an atomic snapshot.
-   - Intent is recorded before filesystem mutations. Commit errors and SIGINT (normally raised as `KeyboardInterrupt`) trigger rollback. Restoration does not overwrite concurrent files. If rollback is interrupted, ownership is uncertain, or restoration fails, backups are retained for manual recovery. SIGKILL and power loss cannot execute Python rollback handlers.
+   - New images and manifest entries are prepared in a private staging directory (`.curator_stage_*`). Publication uses no-clobber hard links where available; the fallback reserves each final name exclusively and renames the staged file over it. Readers can see individual files before the manifest commit; the album is not an atomic snapshot.
+   - Intent is recorded before filesystem mutations. Commit errors, SIGINT (normally raised as `KeyboardInterrupt`), and, in the command-line tool, SIGTERM and SIGHUP trigger rollback. Programs calling the Python API must handle those two signals themselves. Restoration does not overwrite concurrent files. If rollback is interrupted, ownership is uncertain, or restoration fails, backups are retained for manual recovery. SIGKILL and power loss cannot execute Python rollback handlers.
 
 2. **Path Traversal Protection**:
    - Manifest entries must be single filenames within the output directory. Absolute paths, path components, `.`/`..`, reserved manifest filenames, and entries resolving outside the album are rejected with a `RuntimeError`.
@@ -29,7 +29,7 @@ Photo Curator handles user filesystem assets and executes deep learning inferenc
 
 4. **Untracked File Protection**:
    - Photo destinations can replace existing files only when the previous JSON or legacy text manifest tracks them and the user specifies `--overwrite`. The flag permits reuse of a nonempty album, not replacement of untracked photo destinations. Existing preview CSV reports have their own explicit overwrite policy.
-   - Photo, manifest, and restore destinations use no-clobber publication (hard links or `os.O_CREAT | os.O_EXCL`). Both manifest paths are validated independently as regular files. The album directory must remain under the caller’s control; the lock coordinates curator writers, not arbitrary external directory manipulation.
+   - Photo, manifest, and restore destinations use no-clobber publication (hard links or `os.O_CREAT | os.O_EXCL`). Both manifest paths are validated independently as regular files. Where hard links are unavailable, a file that another program writes to a reserved name just before the rename is replaced. The album directory must remain under the caller’s control; the lock coordinates curator writers, not arbitrary external directory manipulation.
 
 5. **Memory Management & Safe Image Decoding**:
    - Pillow's decompression-bomb limit rejects images above ~179 megapixels (twice its default `MAX_IMAGE_PIXELS` of ~89.5 MP); those errors are logged and the affected image is skipped. Images between ~89.5 MP and ~179 MP only raise a warning and are decoded at full resolution, so they can use substantial transient memory. Only JPEG, PNG, WebP, BMP, TIFF, and optionally HEIF decoders are enabled, regardless of the file’s extension.
@@ -38,11 +38,11 @@ Photo Curator handles user filesystem assets and executes deep learning inferenc
 
 6. **CSV Protection**:
    - Reports are staged before publication. New report destinations use no-clobber creation. Existing reports require `--overwrite` and are replaced as directory entries rather than truncated in place.
-   - Symlinks and source-photo inode aliases are rejected; destination inode identity and source aliases are checked again before export. Formula-like path cells are escaped for spreadsheet use. CSV export follows the album commit, so a report failure does not roll back copied photos.
+   - Symlinks and source-photo inode aliases are rejected; destination inode identity and source aliases are checked again before export. Formula-like path cells are escaped for spreadsheet use. CSV export follows the copy step and also runs when copying fails; a report failure does not roll back copied photos.
 
 7. **Supported Dependency Baseline**:
    - Python 3.11+ is required. Security floors cover Pillow, Torch, Transformers, file locks, HTTP libraries, and optional backends.
-   - CI audits every distinct package version in `uv.lock`, including optional and mutually exclusive platform/Python branches. A clean audit means no currently known database matches, not a proof that dependencies are vulnerability-free.
+   - CI audits every distinct package version in `uv.lock`, including optional and mutually exclusive platform/Python branches. The audit also runs weekly. It fails on every advisory except those listed, with a reason and an expiry date, in `scripts/audit_lock.py`. A clean audit means no currently known database matches, not a proof that dependencies are vulnerability-free.
 
 ---
 

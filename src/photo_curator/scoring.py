@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 import cv2
 import numpy as np
 import torch
-from PIL import Image, ImageOps
+from PIL import Image
 from sentence_transformers import SentenceTransformer, util
 
 from photo_curator.models import (
@@ -41,8 +41,9 @@ def technical_score(image: np.ndarray) -> float:
     """Sharpness + exposure score, normalized to [0, 1].
 
     Sharpness is the variance of the Laplacian, standardized by resizing
-    the image to a canonical resolution (max edge MAX_ANALYSIS_DIMENSION)
-    to reduce sensitivity to image resolution, clamped to [SHARPNESS_MIN, SHARPNESS_MAX]
+    the image down or up to a canonical resolution (max edge
+    MAX_ANALYSIS_DIMENSION) so that a small copy does not score as sharper than
+    its original, clamped to [SHARPNESS_MIN, SHARPNESS_MAX]
     and scaled to [0, 1].
 
     Exposure is normalized to [0, 1] using distance from midpoint (0.5),
@@ -60,35 +61,31 @@ def technical_score(image: np.ndarray) -> float:
         raise ValueError(
             f"Image array must have dtype uint8 (0-255 samples), got {image.dtype}."
         )
-    h, w = image.shape[:2]
-    if max(h, w) > MAX_ANALYSIS_DIMENSION:
-        scale = MAX_ANALYSIS_DIMENSION / max(h, w)
-        new_w = max(1, round(w * scale))
-        new_h = max(1, round(h * scale))
-        resized = cv2.resize(
-            image,
-            (new_w, new_h),
-            interpolation=cv2.INTER_AREA,
-        )
-    else:
-        resized = image
-
-    if resized.ndim == 2:
-        gray = resized
-    elif resized.ndim == 3:
-        channels = resized.shape[2]
-        if channels == 1:
-            gray = resized.squeeze(axis=2)
-        elif channels == 2:
-            gray = np.ascontiguousarray(resized[:, :, 0])  # Gray plus alpha
-        elif channels == 3:
-            gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-        elif channels == 4:
-            gray = cv2.cvtColor(resized, cv2.COLOR_BGRA2GRAY)
+    if image.ndim == 2:
+        gray = image
+    elif image.ndim == 3:
+        channels = image.shape[2]
+        if channels <= 2:
+            gray = image[:, :, 0]  # Gray, ignoring any alpha
         else:
-            gray = cv2.cvtColor(resized[:, :, :3], cv2.COLOR_BGR2GRAY)
+            # Drop alpha and extra channels first: OpenCV cannot resize more than 4.
+            bgr = np.ascontiguousarray(image[:, :, :3])
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     else:
         raise ValueError(f"Unsupported image array shape: {image.shape}")
+    gray = np.ascontiguousarray(gray)
+
+    h, w = gray.shape
+    if max(h, w) != MAX_ANALYSIS_DIMENSION:
+        # Enlarge small images too. Laplacian variance is per pixel, so at its
+        # own size a thumbnail would look sharper than the photo it came from.
+        # Lanczos keeps photos just below the limit close to their true score.
+        scale = MAX_ANALYSIS_DIMENSION / max(h, w)
+        gray = cv2.resize(
+            gray,
+            (max(1, round(w * scale)), max(1, round(h * scale))),
+            interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LANCZOS4,
+        )
 
     # Sharpness: clamp then scale to [0, 1]
     raw_sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
@@ -253,6 +250,29 @@ def encode_reference_text(
     return clip_model.encode([text], convert_to_tensor=True)
 
 
+_ORIENTATION_TAG = 0x0112
+_UPRIGHT_TRANSFORMS = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+
+
+def _upright(image: Image.Image) -> Image.Image:
+    """Apply the EXIF orientation.
+
+    ImageOps.exif_transpose also re-serialises the EXIF block, which fails for
+    otherwise readable photos that contain one mistyped tag.
+    """
+    image.load()  # TIFF applies its own orientation here and clears the tag.
+    method = _UPRIGHT_TRANSFORMS.get(image.getexif().get(_ORIENTATION_TAG, 1))
+    return image if method is None else image.transpose(method)
+
+
 def load_image(
     path: Path,
     max_dimension: int = MAX_ANALYSIS_DIMENSION,
@@ -263,19 +283,25 @@ def load_image(
     After full decoding and orientation, images exceeding *max_dimension* are
     downsampled to limit retained pixel buffers; transient decoding and integer
     conversion still allocate memory proportional to the source dimensions.
-    Unsigned 16-bit grayscale is normalized. Signed/32-bit integer TIFFs and
+    Unsigned 16-bit grayscale is normalized, including WhiteIsZero TIFFs. Signed/32-bit integer TIFFs and
     floating-point grayscale are rejected instead of being silently rescaled.
     Returns ``(pil_img, cv_img)`` or ``(None, None)`` on failure.
     """
     try:
-        with Image.open(path, formats=SUPPORTED_FORMATS) as raw_img:
-            oriented = ImageOps.exif_transpose(raw_img)
+        # Pass an open file, not the path: Pillow memory-maps uncompressed TIFFs
+        # opened by path and scrambles the rows of ones with a 90-degree tag.
+        with (
+            open(path, "rb") as file,
+            Image.open(file, formats=SUPPORTED_FORMATS) as raw_img,
+        ):
+            oriented = _upright(raw_img)
             if oriented.mode.startswith("I;16") or oriented.mode == "I":
                 # Mode I also represents signed and 32-bit TIFFs. Validate
                 # their encoded sample type before applying unsigned 16-bit scaling.
+                tags = getattr(raw_img, "tag_v2", {})
                 if raw_img.format == "TIFF" and (
-                    raw_img.tag_v2.get(258) != (16,)  # BitsPerSample
-                    or raw_img.tag_v2.get(339, (1,)) != (1,)  # SampleFormat: unsigned
+                    tags.get(258) != (16,)  # BitsPerSample
+                    or tags.get(339, (1,)) != (1,)  # SampleFormat: unsigned
                 ):
                     raise ValueError(
                         "Only unsigned 16-bit integer grayscale images are supported."
@@ -288,6 +314,8 @@ def load_image(
                 pixels = np.rint(samples.astype(np.float64) * (255.0 / 65535.0)).astype(
                     np.uint8
                 )
+                if tags.get(262) == 0:  # WhiteIsZero, which Pillow inverts only at 8 bits
+                    pixels = 255 - pixels
                 pil_img = Image.fromarray(pixels).convert("RGB")
             elif oriented.mode == "F":
                 raise ValueError(
@@ -302,6 +330,8 @@ def load_image(
                 )
         cv_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
         return pil_img, cv_img
-    except (Image.DecompressionBombError, OSError, SyntaxError, ValueError) as e:
+    except Exception as e:
+        # Decoders raise many types (struct.error, EOFError, TypeError, ...) for
+        # damaged files, and one bad photo must not end a long run.
         logger.warning("Could not read image %s: %s", path.name, e)
         return None, None
