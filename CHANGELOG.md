@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Technical scores change for photos smaller than 1024px.** Sharpness is now measured with every photo resized to the same 1024px maximum edge. Previously small photos were scored at their own size, so a thumbnail could look sharper than its original and be kept in its place by `--dedup_threshold`. Photos of 1024px and above score the same to within rounding.
+- Export the preview CSV even when copying fails, then exit with status 1, so scores are not lost.
+- Report a locked, unwritable, or invalid album, and any invalid option, before models are loaded; a rejected run no longer creates the output directory.
+- Shorten photo names that would exceed the filesystem limit once numbered.
+- `filter_near_duplicates()` treats `target_count=0` as "select nothing" instead of "no limit" and rejects negative counts.
+- Raise the transformers floor to 5.25.0 and filelock to 4.3.0, and refresh the lockfile to resolve 34 of 35 newly published advisories. The remaining Pillow ImageMath advisory (CVE-2026-137940) has no fixed release and does not affect Photo Curator. The refreshed TensorFlow also allows the locked emotion extra on Python 3.14; the lockfile now requires Python 3.11.5+.
+- CI runs Ruff and mypy, tests the source archive, audits dependencies weekly, and sets job timeouts. `scripts/audit_lock.py` fails on packages it cannot audit and on incomplete reports, and supports accepted advisories with an expiry date.
+- Rename six sample photos to match what they show, and update their scores.
+- Ship a `py.typed` marker so type checkers use the package's annotations.
+
+### Fixed
+
+- Roll back failed commits on exFAT and FAT32 volumes. macOS changes a file's inode there on first write, so rollback disowned its own files, left truncated photos behind, and could leave a restored photo empty (its backup was kept). Publishing on filesystems without hard links also no longer needs space for a second copy of the album.
+- Skip any photo that cannot be decoded instead of ending the run: damaged HEIC and other files raised errors that were not caught. Photos with a malformed EXIF tag are now read and rotated normally.
+- Curate to the top level of an external drive, or any directory whose parent is not writable, by placing the lock inside the album.
+- Handle photos with the macOS "Locked" flag, including protected files from FAT cards: they left hidden staging folders behind and made every later `--overwrite` fail.
+- Roll back when the CLI receives SIGTERM or SIGHUP, such as when the terminal is closed.
+- Detect an output that is, contains, or lies inside the input when only letter case differs, and recognise tracked photos whose names differ only in case or Unicode form.
+- Ignore operating-system files such as `.DS_Store` when checking whether the output is empty, and macOS `._*` sidecars during discovery.
+- Replace tracebacks with clear errors for unusable paths, unreadable folders, malformed manifests, model loading failures, and file names that are not valid Unicode.
+- Split legacy text manifests only at newlines, so a name containing another Unicode line separator cannot make an unrelated file look tracked.
+- Disable emotion scoring for every kind of DeepFace initialization failure.
+- Decode uncompressed TIFFs with a 90-degree orientation tag correctly, and stop reading 16-bit WhiteIsZero TIFFs as negatives.
+- Accept arrays with more than four channels of any size in `technical_score()`.
+- Fail the Windows CI job when its tests fail; PowerShell reported only the last command of each step.
+- Cover ranking order, scoring weights, `--dedup_threshold`, `--no_deepface`, CLIP and DeepFace arguments, and pixel-level decoding in tests, and repair two tests that could not fail.
+
 ## [2.0.0] - 2026-10-24
 
 ### Breaking Changes

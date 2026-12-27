@@ -14,7 +14,7 @@ import pytest
 
 from photo_curator.models import ScoredImage
 from photo_curator.storage import copy_top_images, export_scores_csv, file_identity
-from tests.conftest import save_test_image
+from tests.conftest import SUBPROCESS_TIMEOUT, save_test_image
 
 
 class TestExportScoresCSV:
@@ -319,10 +319,11 @@ class TestCopyTopImages:
         with pytest.raises(RuntimeError, match="is not empty. Specify overwrite=True"):
             copy_top_images(scored, out_dir, overwrite=False)
 
-    def test_preview_csv_manifest_conflict_rejected(self, tmp_path):
+    def test_preview_csv_manifest_conflict_rejected(self, tmp_path, capsys):
         """Preview CSV pointing to manifest file name should trigger an error in CLI."""
         from photo_curator.cli import main
 
+        save_test_image(tmp_path / "photo.jpg")
         test_args = [
             "photo-curator",
             "--input", str(tmp_path),
@@ -330,8 +331,10 @@ class TestCopyTopImages:
             "--preview_csv", str(tmp_path / ".curator_manifest.json"),
         ]
         with mock.patch("sys.argv", test_args):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SystemExit) as exc:
                 main()
+        assert exc.value.code == 2
+        assert "conflicts with the internal curator manifest" in capsys.readouterr().err
 
     def test_commit_concurrent_untracked_collision_rejected(self, tmp_path):
         """Untracked file created concurrently during run should trigger rollback, not overwrite."""
@@ -463,8 +466,8 @@ class TestCopyTopImages:
         staged_dirs = [p for p in out_dir.iterdir() if p.name.startswith(".curator_stage_")]
         assert staged_dirs == []
 
-    def test_staging_unlink_failure_tracked_in_committed(self, tmp_path):
-        """Failure to unlink staged_src does not crash commit and final_dest is tracked."""
+    def test_staging_cleanup_failure_does_not_undo_the_album(self, tmp_path):
+        """A staging directory that cannot be removed must not fail a finished commit."""
         out_dir = tmp_path / "out"
         out_dir.mkdir()
 
@@ -473,21 +476,24 @@ class TestCopyTopImages:
         save_test_image(img)
         scored = [ScoredImage(img, 0.9, 0.5, 0.5, 0.0)]
 
-        orig_unlink = Path.unlink
+        real_unlink = os.unlink
+        refused = []
 
-        def failing_unlink(self, *args, **kwargs):
-            if ".curator_stage_" in str(self):
+        def failing_unlink(path, *args, **kwargs):
+            # rmtree passes bare names with dir_fd, so match the staged photo's name.
+            if Path(path).name == "1_a.jpg":
+                refused.append(path)
                 raise OSError("Cannot unlink staged link")
-            return orig_unlink(self, *args, **kwargs)
+            return real_unlink(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "unlink", failing_unlink):
-            copied = copy_top_images(scored, out_dir)
-            assert copied == 1
-            assert (out_dir / "1_a.jpg").exists()
-            assert (out_dir / ".curator_manifest.json").exists()
+        with mock.patch("os.unlink", side_effect=failing_unlink):
+            assert copy_top_images(scored, out_dir) == 1
+        assert refused, "the simulated cleanup failure never happened"
+        assert (out_dir / "1_a.jpg").read_bytes() == img.read_bytes()
+        assert (out_dir / ".curator_manifest.json").exists()
 
     def test_exclusive_copy_fallback_when_hard_links_unsupported(self, tmp_path):
-        """When os.link is unsupported (e.g. FAT32/exFAT), O_CREAT|O_EXCL stream copy succeeds."""
+        """When os.link is unsupported (e.g. FAT32/exFAT), exclusive reservation succeeds."""
         out_dir = tmp_path / "out"
         out_dir.mkdir()
 
@@ -532,7 +538,7 @@ class TestCopyTopImages:
         assert (out_dir / "1_new.jpg").read_text() == "concurrent content"
 
     def test_exclusive_copy_fallback_preserves_metadata(self, tmp_path):
-        """Exclusive stream copy fallback must preserve mtime from source photo via copystat."""
+        """The no-hard-link fallback must preserve the source photo's mtime."""
         out_dir = tmp_path / "out"
         out_dir.mkdir()
 
@@ -553,7 +559,7 @@ class TestCopyTopImages:
         assert abs(dest_file.stat().st_mtime - target_mtime) < 1.0
 
     def test_exclusive_copy_fallback_partial_failure_routes_to_rollback(self, tmp_path):
-        """Failed stream copy must register destination and route through rollback_errors if unlink fails."""
+        """A reserved name that cannot be removed again is reported and backups are kept."""
         out_dir = tmp_path / "out"
         out_dir.mkdir()
 
@@ -570,7 +576,7 @@ class TestCopyTopImages:
             return orig_unlink(self, *args, **kwargs)
 
         with mock.patch("os.link", side_effect=OSError("Operation not supported")):
-            with mock.patch("shutil.copyfileobj", side_effect=OSError("Disk write error mid-stream")):
+            with mock.patch("os.replace", side_effect=OSError("Disk error during rename")):
                 with mock.patch.object(Path, "unlink", failing_unlink):
                     with pytest.raises(RuntimeError, match="Recovery files preserved in"):
                         copy_top_images(scored, out_dir)
@@ -615,16 +621,8 @@ def test_interrupted_rollback_preserves_recovery_files(tmp_path):
     out = tmp_path / "out"
     copy_top_images([ScoredImage(old, .9, .5, .5, 0)], out)
     previous_manifest = (out / ".curator_manifest.json").read_bytes()
-    real_replace = os.replace
-
-    def interrupt_restore(src, dst):
-        if ".curator_backup_" in str(src):
-            raise KeyboardInterrupt()
-        return real_replace(src, dst)
-
-    with mock.patch("photo_curator.storage.os.link", side_effect=KeyboardInterrupt), mock.patch(
-        "photo_curator.storage.os.replace", side_effect=interrupt_restore
-    ):
+    # Interrupts publication first, then the restore that follows it.
+    with mock.patch("photo_curator.storage.os.link", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             copy_top_images([ScoredImage(new, .9, .5, .5, 0)], out, overwrite=True)
 
@@ -660,7 +658,7 @@ except RuntimeError as error:
     sys.exit(23)
 """, str(out / ".." / "out")],
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT,
         )
         assert competitor.returncode == 23, competitor.stdout + competitor.stderr
         assert {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()} == before

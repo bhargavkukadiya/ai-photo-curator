@@ -42,7 +42,7 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 
 ## Development Setup
 
-Use Python 3.11 or newer. The locked setup matches CI and creates `.venv` automatically:
+Use Python 3.11.5 or newer for the locked setup. It matches CI and creates `.venv` automatically:
 
 ```bash
 python -m pip install --upgrade uv
@@ -95,7 +95,7 @@ For the locked optional-backend environment, use `uv sync --frozen --extra dev -
 - **Docstrings:** Document all public functions, classes, and CLI parameters using Google or PEP 257 style docstrings. Explain the *why* and operational constraints, not just the *what*.
 - **Error Handling:** Avoid bare `except:` clauses. Catch specific exceptions and log helpful context.
 - **Memory Safety:** When processing images, avoid keeping uncompressed full-resolution bitmaps in long-lived variables or batch lists.
-- **Filesystem Operations:** Stage and validate writes before publication, then attempt rollback on commit errors. Individual hard links are atomic; an album update and the exclusive-stream fallback are not atomic snapshots. Never overwrite untracked photo destinations, even with `--overwrite`. Record transaction intent before mutations and retain backups when ownership or restoration is uncertain. Stage CSV reports and replace permitted destinations without truncating existing inodes.
+- **Filesystem Operations:** Stage and validate writes before publication, then attempt rollback on commit errors. Individual hard links are atomic; an album update is not an atomic snapshot. Test changes on a filesystem without hard links too: FAT and exFAT also change a file's inode when it is first written. Never overwrite untracked photo destinations, even with `--overwrite`. Record transaction intent before mutations and retain backups when ownership or restoration is uncertain. Stage CSV reports and replace permitted destinations without truncating existing inodes.
 
 ---
 
@@ -114,6 +114,10 @@ uv run --frozen --extra dev --extra emotion --extra heic pytest -v
 # Run a specific test module or method
 uv run --frozen --extra dev pytest tests/test_selection.py -k "TestFilterNearDuplicates" -v
 
+# Lint and type-check (CI enforces both)
+uv run --frozen --extra dev ruff check .
+uv run --frozen --extra dev mypy
+
 # Check for syntax errors across all modules
 uv run --frozen --extra dev python -m compileall -q src tests scripts album_selector.py test_album_selector.py setup.py
 
@@ -123,8 +127,8 @@ uv run --frozen --extra dev pytest test_album_selector.py -v
 # Confirm uv.lock matches pyproject.toml (CI enforces this)
 uv lock --check
 
-# Build the distribution
-uv build --wheel
+# Build the source archive, and the wheel from it
+uv build
 
 # Audit every locked registry package/version (requires network access)
 uv run --no-project --python 3.12 --with pip-audit python scripts/audit_lock.py
@@ -142,9 +146,10 @@ The [CI workflow](.github/workflows/ci.yml) currently runs:
 
 | Job | Platforms / Python | Checks |
 | --- | --- | --- |
-| Core | Ubuntu: 3.11, 3.12, 3.13; macOS and Windows: 3.12 | Lockfile freshness (`uv lock --check`), frozen core/dev installation, full suite, wheel build, imports outside the checkout, and both console entrypoints |
+| Lint | Ubuntu: 3.12 | Ruff and mypy |
+| Core | Ubuntu: 3.11, 3.12, 3.13; macOS and Windows: 3.12 | Lockfile freshness (`uv lock --check`), frozen core/dev installation, full suite, source archive and wheel build, imports outside the checkout, and both console entrypoints; the legacy test entrypoint from the unpacked source archive (Ubuntu 3.12) |
 | Optional backends | Ubuntu: 3.12 | Frozen dev/emotion/HEIC installation and full suite including the real backend smoke checks |
-| Security | Ubuntu: 3.12 | Advisory audit of every distinct registry package/version in `uv.lock`, including alternate versions and extras |
+| Security | Ubuntu: 3.12 | Advisory audit of every distinct registry package/version in `uv.lock`, including alternate versions and extras; also runs weekly |
 
 `scripts/check_wheel.py` expects one wheel in `dist/` and replaces the editable package in its calling environment with that wheel. CI runs it after the tests. Use a disposable environment if running that script locally.
 

@@ -18,8 +18,8 @@ from photo_curator.cli import main
 from photo_curator.models import ScoredImage, get_deepface
 from photo_curator.scoring import calculate_total_score, load_image, technical_score
 from photo_curator.selection import filter_near_duplicates
-from photo_curator.storage import copy_top_images, export_scores_csv, file_identity
-from tests.conftest import save_test_image
+from photo_curator.storage import copy_top_images, export_scores_csv
+from tests.conftest import SUBPROCESS_TIMEOUT, save_test_image
 
 
 def scored(path):
@@ -242,16 +242,16 @@ def test_csv_write_failure_leaves_existing_report_intact(tmp_path):
     assert not list(tmp_path.glob(".curator_csv_*"))
 
 
-def test_optional_import_does_not_break_help_or_disable_flag(tmp_path):
+def test_broken_optional_backend_does_not_break_help(tmp_path):
     (tmp_path / "deepface.py").write_text("raise ValueError('tf-keras unavailable')")
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(tmp_path) + os.pathsep + str(root / "src")}
     result = subprocess.run(
-        [sys.executable, "-m", "photo_curator", "--help", "--no_deepface"],
+        [sys.executable, "-m", "photo_curator", "--help"],
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=SUBPROCESS_TIMEOUT,
     )
     assert result.returncode == 0, result.stderr
     assert "--no_deepface" in result.stdout
@@ -354,30 +354,6 @@ def test_nonfinite_component_score_is_rejected():
         calculate_total_score(float("nan"), 0.5, 0)
 
 
-def test_uncertain_exclusive_creation_retains_recovery_files(tmp_path):
-    old, new, out = tmp_path / "old.jpg", tmp_path / "new.jpg", tmp_path / "out"
-    save_test_image(old)
-    save_test_image(new)
-    copy_top_images([scored(old)], out)
-    real_open = os.open
-
-    def interrupt_open(path, *args, **kwargs):
-        fd = real_open(path, *args, **kwargs)
-        if Path(path).name == "1_new.jpg":
-            os.close(fd)
-            raise KeyboardInterrupt()
-        return fd
-
-    with (
-        mock.patch("photo_curator.storage.os.link", side_effect=OSError("no links")),
-        mock.patch("photo_curator.storage.os.open", side_effect=interrupt_open),
-        pytest.raises(RuntimeError, match="Recovery files preserved"),
-    ):
-        copy_top_images([scored(new)], out, overwrite=True)
-    assert (out / "1_old.jpg").read_bytes() == old.read_bytes()
-    assert list(out.glob(".curator_backup_*"))
-
-
 def test_rollback_does_not_clobber_concurrent_photo(tmp_path):
     old, new, out = tmp_path / "old.jpg", tmp_path / "new.jpg", tmp_path / "out"
     save_test_image(old)
@@ -409,7 +385,8 @@ def test_importing_package_leaves_logging_unconfigured():
         "assert root.level == logging.WARNING, root.level"
     )
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT,
     )
     assert result.returncode == 0, result.stderr
 

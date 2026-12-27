@@ -57,11 +57,14 @@ ehthumbs.db
 .curator_stage_*/
 .curator_backup_*/
 .*.curator.lock/
+.curator.lock/
 .curator_manifest.tmp
 .curator_csv_*
 output/
 out/
 sample_out/
+/album/
+/selected/
 
 # CSV Outputs (preserve sample benchmark data)
 *.csv

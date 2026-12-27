@@ -14,51 +14,37 @@ _SRC_DIR = Path(__file__).resolve().parent / "src"
 if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
-from tests.test_cli import (  # photo_dir is a fixture TestCLIValidation needs
-    TestCLIValidation,
-    photo_dir,  # noqa: F401
-    test_preview_inside_fresh_output,
-)
-from tests.test_scoring import (
-    TestAestheticScore,
-    TestCalculateTotalScore,
-    TestEmotionScore,
-    TestIsImageFile,
-    TestLoadImage,
-    TestTechnicalScore,
-)
-from tests.test_selection import TestFilterNearDuplicates, TestScoredImage
-from tests.test_storage import (
-    TestCopyTopImages,
-    TestExportScoresCSV,
-    test_commit_cancellation_restores_album_and_releases_lock,
-    test_competing_process_is_rejected_before_manifest_access,
-    test_interrupted_rollback_preserves_recovery_files,
+from tests import (
+    test_audit_lock,
+    test_cli,
+    test_image_scoring,
+    test_optional_backends,
+    test_regressions,
+    test_reliability,
+    test_scoring,
+    test_selection,
+    test_storage,
 )
 
-__all__ = [
-    "TestIsImageFile",
-    "TestTechnicalScore",
-    "TestAestheticScore",
-    "TestEmotionScore",
-    "TestCalculateTotalScore",
-    "TestLoadImage",
-    "TestScoredImage",
-    "TestFilterNearDuplicates",
-    "TestExportScoresCSV",
-    "TestCopyTopImages",
-    "TestCLIValidation",
-    "test_preview_inside_fresh_output",
-    "test_commit_cancellation_restores_album_and_releases_lock",
-    "test_interrupted_rollback_preserves_recovery_files",
-    "test_competing_process_is_rejected_before_manifest_access",
-]
+__all__: list[str] = []
 
-# Keep the legacy runner aligned with new function-based regression suites.
-from tests import test_optional_backends, test_regressions, test_selection
-
-for _module in (test_optional_backends, test_regressions, test_selection):
-    for _name, _test in vars(_module).items():
-        if _name.startswith("test_") and callable(_test):
-            globals()[_name] = _test
+# Re-export every test and fixture, so new ones never have to be listed here.
+for _module in (
+    test_audit_lock,
+    test_cli,
+    test_image_scoring,
+    test_optional_backends,
+    test_regressions,
+    test_reliability,
+    test_scoring,
+    test_selection,
+    test_storage,
+):
+    for _name, _value in vars(_module).items():
+        _defined_here = getattr(_value, "__module__", None) == _module.__name__
+        _is_fixture = type(_value).__name__ == "FixtureFunctionDefinition"
+        if _is_fixture or (_defined_here and _name.startswith(("test_", "Test"))):
+            if globals().get(_name, _value) is not _value:
+                raise RuntimeError(f"Duplicate test name across modules: {_name}")
+            globals()[_name] = _value
             __all__.append(_name)

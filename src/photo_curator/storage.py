@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import logging
 import os
@@ -10,9 +11,10 @@ import secrets
 import shutil
 import stat
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 from tqdm import tqdm
 
@@ -26,6 +28,26 @@ logger = logging.getLogger(__name__)
 
 FileIdentity = tuple[int, int]
 _UNVALIDATED = object()
+
+# Lock used inside the album when its parent directory cannot hold one.
+_INNER_LOCK_NAME = ".curator.lock"
+_MAX_NAME_BYTES = 255
+# Files an operating system adds by itself; they do not make an output "in use".
+_OS_METADATA_NAMES = frozenset(
+    {
+        ".DS_Store",
+        ".localized",
+        ".fseventsd",
+        ".Spotlight-V100",
+        ".TemporaryItems",
+        ".Trashes",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "Thumbs.db",
+        "desktop.ini",
+        "lost+found",
+    }
+)
 
 
 def file_identity(path: Path) -> FileIdentity | None:
@@ -44,7 +66,8 @@ def file_identity(path: Path) -> FileIdentity | None:
 @dataclass
 class _Publication:
     path: Path
-    identity: FileIdentity | None
+    identities: set[FileIdentity] = field(default_factory=set)
+    reserving: bool = False
 
 
 def _publish_new_file(
@@ -53,10 +76,17 @@ def _publish_new_file(
     """Publish to a vacant slot, recording intent before any mutation.
 
     Hard-link ownership can be reconciled even if interruption occurs after the
-    syscall. If exclusive creation is interrupted before its inode is recorded,
-    rollback retains recovery files rather than guessing which file to delete.
+    syscall. Filesystems without hard links (exFAT, FAT32) instead reserve the
+    name exclusively with an empty file and rename *source* over it, so nothing
+    is copied twice and no partial photo is ever visible. *source* may therefore
+    be consumed. Another program that writes to a reserved name in the moment
+    before the rename loses that write, so the album directory must stay under
+    the caller's control while it is being updated.
     """
-    intent = _Publication(destination, file_identity(source))
+    intent = _Publication(destination)
+    identity = file_identity(source)
+    if identity is not None:
+        intent.identities.add(identity)
     journal.append(intent)
     try:
         os.link(source, destination)
@@ -68,9 +98,9 @@ def _publish_new_file(
             "Refusing to overwrite untracked file."
         ) from e
     except OSError:
-        pass  # Filesystems without hard links use exclusive streaming creation.
+        pass  # Filesystems without hard links use an exclusive reservation.
 
-    intent.identity = None
+    intent.reserving = True
     try:
         fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as e:
@@ -82,19 +112,24 @@ def _publish_new_file(
     except OSError:
         journal.remove(intent)
         raise
-    with open(fd, "wb", closefd=True) as out_f:
-        info = os.fstat(out_f.fileno())
-        intent.identity = info.st_dev, info.st_ino
-        with open(source, "rb") as in_f:
-            shutil.copyfileobj(in_f, out_f)
-    shutil.copystat(source, destination, follow_symlinks=False)
+    os.close(fd)
+    # Read back by path, because FAT drivers renumber files. Never claim a file
+    # that already has content: another program put it there.
+    reservation = file_identity(destination)
+    if reservation is None or destination.lstat().st_size:
+        raise RuntimeError(f"Destination file '{destination}' changed during commit.")
+    intent.identities.add(reservation)
+    os.replace(source, destination)
 
 
 def _remove_publication(intent: _Publication) -> None:
     current = file_identity(intent.path)
     if current is None:
         return
-    if intent.identity is None or current != intent.identity:
+    # An interrupted reservation may not have recorded its inode, but the name
+    # was vacant when it began and an empty file holds nothing to lose.
+    unrecorded_reservation = intent.reserving and not intent.path.lstat().st_size
+    if current not in intent.identities and not unrecorded_reservation:
         raise RuntimeError(
             f"Ownership of '{intent.path}' is uncertain; retaining recovery files."
         )
@@ -107,10 +142,13 @@ def _restore_backup(backup: Path, destination: Path) -> None:
     try:
         _publish_new_file(backup, destination, journal)
     except BaseException:
-        for intent in journal:
-            _remove_publication(intent)
+        # A backup that is gone was already renamed into place, so the
+        # destination now holds the only copy and must be kept.
+        if backup.exists():
+            for intent in journal:
+                _remove_publication(intent)
         raise
-    backup.unlink()
+    backup.unlink(missing_ok=True)
 
 
 _STAGED_REPORT_FLAGS = (
@@ -168,7 +206,8 @@ def export_scores_csv(
     csv_path = csv_path.parent.resolve() / csv_path.name. The parent is not
     resolved again here, so redirection through a symlink after validation is
     rejected. Status is included only when statuses is supplied, with Unselected
-    as the default for unmapped paths.
+    as the default for unmapped paths. Names that are not valid Unicode are
+    written with backslash escapes.
     """
     csv_path = csv_path.absolute()
     if expected_identity is _UNVALIDATED:
@@ -199,7 +238,14 @@ def export_scores_csv(
     )
     journal: list[_Publication] = []
     try:
-        with open(fd, "w", newline="", encoding="utf-8", closefd=True) as f:
+        with open(
+            fd,
+            "w",
+            newline="",
+            encoding="utf-8",
+            errors="backslashreplace",
+            closefd=True,
+        ) as f:
             writer = csv.writer(f)
             header = ["Path", "TotalScore", "Technical", "Aesthetic", "Emotion"]
             if statuses is not None:
@@ -240,6 +286,101 @@ def export_scores_csv(
     logger.info("Preview CSV saved to %s", csv_path)
 
 
+def album_has_content(album: Path) -> bool:
+    """Whether *album* holds anything besides metadata an operating system adds."""
+    return album.exists() and any(
+        entry.name not in _OS_METADATA_NAMES
+        and entry.name != _INNER_LOCK_NAME
+        and not entry.name.startswith("._")
+        for entry in album.iterdir()
+    )
+
+
+def album_lock_paths(album: Path) -> tuple[Path, Path]:
+    """Return the preferred lock path beside *album* and the fallback inside it."""
+    inner = album / _INNER_LOCK_NAME
+    # A filesystem root has no name and nothing beside it.
+    beside = album.parent / f".{album.name}.curator.lock" if album.name else inner
+    return beside, inner
+
+
+@contextmanager
+def _album_lock(album: Path) -> Iterator[None]:
+    """Hold the exclusive, cross-process lock for an existing album directory.
+
+    The lock lives beside the album. If the parent cannot hold it (the top level
+    of a mounted drive, a filesystem root, or an album name near the length
+    limit) it is created inside the album instead. Both places are checked, so
+    writers with different permissions on the parent still exclude each other.
+    """
+    beside, inner = album_lock_paths(album)
+
+    def locked(path: Path) -> RuntimeError:
+        return RuntimeError(
+            f"Output directory '{album}' is locked by another writer. "
+            f"If the writer was terminated, inspect recovery files and remove "
+            f"the abandoned lock directory '{path}' before retrying."
+        )
+
+    held = beside
+    try:
+        beside.mkdir()
+    except FileExistsError as e:
+        raise locked(beside) from e
+    except OSError as beside_error:
+        held = inner
+        try:
+            inner.mkdir()
+        except FileExistsError as e:
+            raise locked(inner) from e
+        except OSError as e:
+            raise RuntimeError(
+                f"Cannot create a lock for output directory '{album}': "
+                f"{beside_error}; {e}"
+            ) from e
+    try:
+        # Each writer creates its own lock before looking for the other one, so
+        # two simultaneous writers can both back off but never both proceed.
+        other = inner if held == beside else beside
+        with suppress(OSError):
+            if other != held and other.lstat():
+                raise locked(other)
+        yield
+    finally:
+        held.rmdir()
+
+
+def check_album_ready(output_path: Path, *, overwrite: bool = False) -> None:
+    """Raise RuntimeError if copy_top_images could not use *output_path* now.
+
+    Creates the directory, briefly takes the album lock, validates the existing
+    manifest and tracked files, and tests that the album is writable, so callers
+    can fail before slow work. Directories it created are removed on failure.
+    copy_top_images repeats every check when it runs.
+    """
+    output_path = output_path.resolve()
+    created: list[Path] = []
+    try:
+        for path in (output_path, *output_path.parents):
+            if path.exists():
+                break
+            created.append(path)
+        output_path.mkdir(parents=True, exist_ok=True)
+        with _album_lock(output_path):
+            _read_previous_album(output_path, overwrite=overwrite)
+            # The lock may live beside the album, so test writing inside it too.
+            os.rmdir(tempfile.mkdtemp(dir=output_path, prefix=".curator_stage_"))
+    except BaseException as e:
+        for path in created:
+            with suppress(OSError):
+                path.rmdir()
+        if isinstance(e, OSError):
+            raise RuntimeError(
+                f"Cannot use output directory '{output_path}': {e}"
+            ) from e
+        raise
+
+
 def copy_top_images(
     images: list[ScoredImage],
     output_path: Path,
@@ -248,26 +389,149 @@ def copy_top_images(
 ) -> int:
     """Copy an album under an exclusive, cross-process directory lock.
 
-    A competing writer fails before reading the manifest. The lock lives beside
-    the album so it does not interfere with the nonempty-output guard. After an
+    A competing writer fails before reading the manifest. The lock normally lives
+    beside the album, or inside it when the parent is not writable. After an
     uncatchable process termination, remove the abandoned lock directory only
     after confirming that no writer is running and inspecting recovery files.
     """
     output_path = output_path.resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = output_path.parent / f".{output_path.name}.curator.lock"
-    try:
-        lock_path.mkdir()
-    except FileExistsError as e:
-        raise RuntimeError(
-            f"Output directory '{output_path}' is locked by another writer. "
-            f"If the writer was terminated, inspect recovery files and remove "
-            f"the abandoned lock directory '{lock_path}' before retrying."
-        ) from e
-    try:
+    output_path.mkdir(parents=True, exist_ok=True)
+    with _album_lock(output_path):
         return _copy_top_images_locked(images, output_path, overwrite=overwrite)
-    finally:
-        lock_path.rmdir()
+
+
+def _read_manifest_entries(output_path: Path) -> list[object]:
+    """Return the raw entries of the current or legacy manifest, if any."""
+    manifest_file = output_path / MANIFEST_FILENAME
+    legacy_manifest_file = output_path / LEGACY_MANIFEST_FILENAME
+    if manifest_file.exists():
+        try:
+            data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("files"), list):
+                return data["files"]
+            if isinstance(data, list):
+                return data
+            raise ValueError("Invalid manifest structure")
+        except (OSError, ValueError) as e:
+            raise RuntimeError(
+                f"Failed to read/parse manifest '{manifest_file}': {e}"
+            ) from e
+    if legacy_manifest_file.exists():
+        try:
+            # Not splitlines(): names may contain other Unicode line separators.
+            text = legacy_manifest_file.read_text(encoding="utf-8")
+            return list(text.split("\n"))
+        except (OSError, ValueError) as e:
+            raise RuntimeError(
+                f"Failed to read existing legacy manifest '{legacy_manifest_file}': {e}"
+            ) from e
+    return []
+
+
+def _reject_locked_file(path: Path) -> None:
+    """Refuse to replace a file the user protected with a filesystem flag."""
+    flags = getattr(path.lstat(), "st_flags", 0)
+    if flags & (stat.UF_IMMUTABLE | stat.UF_APPEND):
+        raise RuntimeError(
+            f"Album file '{path}' is locked, so it cannot be replaced. Unlock it "
+            f"(Finder > Get Info > Locked, or 'chflags nouchg') and retry."
+        )
+
+
+def _unlock_copy(path: Path) -> None:
+    """Drop lock flags copied from a protected source (macOS and BSD).
+
+    Protected camera files arrive locked; a locked staged copy could neither be
+    published by hard link, cleaned up, nor replaced by a later run.
+    """
+    flags = getattr(path.lstat(), "st_flags", 0)
+    locks = flags & (stat.UF_IMMUTABLE | stat.UF_APPEND)
+    if locks and hasattr(os, "chflags"):
+        os.chflags(path, flags & ~locks)
+
+
+def _read_previous_album(
+    output_path: Path, *, overwrite: bool
+) -> tuple[set[str], dict[Path, FileIdentity | None]]:
+    """Validate an album directory before it is changed.
+
+    Returns the tracked file names and the identities of every file the
+    transaction may replace, including both reserved manifest paths.
+    """
+    resolved_output = output_path.resolve()
+    identities: dict[Path, FileIdentity | None] = {}
+    for name in (MANIFEST_FILENAME, LEGACY_MANIFEST_FILENAME):
+        path = output_path / name
+        if path.is_symlink():
+            raise RuntimeError(
+                f"Manifest file '{path}' is a symlink. Refusing to proceed."
+            )
+        identities[path] = file_identity(path)
+        if identities[path] is not None:
+            _reject_locked_file(path)
+
+    if not overwrite and album_has_content(output_path):
+        raise RuntimeError(
+            f"Output directory '{output_path}' is not empty. "
+            "Specify overwrite=True to allow writing to it."
+        )
+
+    tracked: set[str] = set()
+    for fname in _read_manifest_entries(output_path):
+        if not isinstance(fname, str):
+            raise RuntimeError(
+                f"Manifest security error: invalid non-string entry in manifest: {fname!r}"
+            )
+        if not fname:
+            continue
+        # Path traversal protection
+        if Path(fname).name != fname or fname in (
+            ".",
+            "..",
+            MANIFEST_FILENAME,
+            LEGACY_MANIFEST_FILENAME,
+        ):
+            raise RuntimeError(
+                f"Manifest security error: invalid or path-traversal entry '{fname}' in manifest."
+            )
+        target = output_path / fname
+        try:
+            if target.resolve().parent != resolved_output:
+                raise RuntimeError("entry resolves outside output directory.")
+            # Reject directories, symlinks, and special files before any change.
+            identities[target] = file_identity(target)
+            if identities[target] is not None:
+                _reject_locked_file(target)
+        except (OSError, RuntimeError, ValueError) as e:
+            raise RuntimeError(
+                f"Manifest security error validating '{fname}': {e}"
+            ) from e
+        tracked.add(fname)
+    return tracked, identities
+
+
+def _album_filename(output_path: Path, prefix: str, name: str) -> str:
+    """Prefix *name*, shortening its stem if the filesystem rejects the length."""
+    filename = prefix + name
+    try:
+        (output_path / filename).lstat()
+    except OSError as e:
+        if e.errno != errno.ENAMETOOLONG:
+            return filename
+        suffix = Path(name).suffix
+        stem = prefix + name.removesuffix(suffix)
+        while stem and len(os.fsencode(stem + suffix)) > _MAX_NAME_BYTES:
+            stem = stem[:-1]
+        return stem + suffix
+    return filename
+
+
+def _remove_temporary_directory(path: Path | None) -> None:
+    if path is None:
+        return
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        logger.warning("Could not remove temporary directory '%s'.", path)
 
 
 def _copy_top_images_locked(
@@ -290,112 +554,14 @@ def _copy_top_images_locked(
     filesystem errors can raise OSError; cancellation propagates after successful
     rollback. Cleanup is best effort, with uncertain recovery backups retained.
     """
-    output_path.mkdir(parents=True, exist_ok=True)
-    resolved_output = output_path.resolve()
     manifest_file = output_path / MANIFEST_FILENAME
     legacy_manifest_file = output_path / LEGACY_MANIFEST_FILENAME
-
-    # Reject symlinked manifest
-    if manifest_file.is_symlink():
-        raise RuntimeError(
-            f"Manifest file '{manifest_file}' is a symlink. Refusing to proceed."
-        )
-    if legacy_manifest_file.is_symlink():
-        raise RuntimeError(
-            f"Manifest file '{legacy_manifest_file}' is a symlink. Refusing to proceed."
-        )
-
-    # Validate both reserved paths, including the unused legacy manifest.
-    previous_identities: dict[Path, FileIdentity | None] = {
-        path: file_identity(path) for path in (manifest_file, legacy_manifest_file)
+    validated_previous_entries, previous_identities = _read_previous_album(
+        output_path, overwrite=overwrite
+    )
+    tracked_identities = {
+        previous_identities[output_path / name] for name in validated_previous_entries
     }
-
-    # Enforce overwrite guard inside copy_top_images
-    if not overwrite:
-        has_existing_files = output_path.exists() and any(
-            True for _ in output_path.iterdir()
-        )
-        if has_existing_files:
-            raise RuntimeError(
-                f"Output directory '{output_path}' is not empty. "
-                "Specify overwrite=True to allow writing to it."
-            )
-
-    validated_previous_entries: set[str] = set()
-    raw_entries: list[str] = []
-
-    if manifest_file.exists():
-        if not manifest_file.is_file():
-            raise RuntimeError(
-                f"Manifest path '{manifest_file}' exists and is not a regular file."
-            )
-        try:
-            data = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if (
-                isinstance(data, dict)
-                and "files" in data
-                and isinstance(data["files"], list)
-            ):
-                raw_entries = data["files"]
-            elif isinstance(data, list):
-                raw_entries = data
-            else:
-                raise ValueError("Invalid manifest structure")
-        except (OSError, json.JSONDecodeError, ValueError) as e:
-            raise RuntimeError(
-                f"Failed to read/parse manifest '{manifest_file}': {e}"
-            ) from e
-    elif legacy_manifest_file.exists():
-        if not legacy_manifest_file.is_file():
-            raise RuntimeError(
-                f"Manifest path '{legacy_manifest_file}' exists and is not a regular file."
-            )
-        try:
-            raw_entries = legacy_manifest_file.read_text(encoding="utf-8").splitlines()
-        except OSError as e:
-            raise RuntimeError(
-                f"Failed to read existing legacy manifest '{legacy_manifest_file}': {e}"
-            ) from e
-
-    for item in raw_entries:
-        if not isinstance(item, str):
-            raise RuntimeError(
-                f"Manifest security error: invalid non-string entry in manifest: {item!r}"
-            )
-        fname = item
-        if not fname:
-            continue
-        # Path traversal protection
-        if Path(fname).name != fname or fname in (
-            ".",
-            "..",
-            MANIFEST_FILENAME,
-            LEGACY_MANIFEST_FILENAME,
-        ):
-            raise RuntimeError(
-                f"Manifest security error: invalid or path-traversal entry '{fname}' in manifest."
-            )
-        target = output_path / fname
-        try:
-            resolved_target = target.resolve()
-            if resolved_target.parent != resolved_output:
-                raise RuntimeError(
-                    f"Manifest security error: entry '{fname}' resolves outside output directory."
-                )
-        except (OSError, RuntimeError) as e:
-            raise RuntimeError(
-                f"Manifest security error validating '{fname}': {e}"
-            ) from e
-
-        # Reject directories and non-regular tracked entries before starting transaction
-        if target.exists() or target.is_symlink():
-            if target.is_symlink() or not target.is_file():
-                raise RuntimeError(
-                    f"Manifest security error: tracked entry '{fname}' in '{manifest_file}' is not a regular file (directory or special file)."
-                )
-
-        validated_previous_entries.add(fname)
-        previous_identities[target] = file_identity(target)
 
     if not images:
         return 0
@@ -405,16 +571,21 @@ def _copy_top_images_locked(
 
     # Pre-validate all target destinations before copying anything
     for idx, scored in enumerate(images, start=1):
-        filename = f"{idx:0{width}d}_{scored.path.name}"
+        filename = _album_filename(output_path, f"{idx:0{width}d}_", scored.path.name)
         dest = output_path / filename
 
-        # Reject untracked destination collisions
-        if dest.exists() or dest.is_symlink():
-            if filename not in validated_previous_entries:
-                raise RuntimeError(
-                    f"Destination file '{dest}' already exists and is not tracked by the previous manifest. "
-                    "Refusing to overwrite untracked file."
-                )
+        # Reject untracked destination collisions. Compare identities as well as
+        # names: a case- or Unicode-insensitive filesystem can hold the tracked
+        # file under a differently spelled name.
+        if (
+            (dest.exists() or dest.is_symlink())
+            and filename not in validated_previous_entries
+            and file_identity(dest) not in tracked_identities
+        ):
+            raise RuntimeError(
+                f"Destination file '{dest}' already exists and is not tracked by the previous manifest. "
+                "Refusing to overwrite untracked file."
+            )
         new_manifest_entries.append(filename)
 
     # Allocate staging and backup directories under cleanup protection
@@ -433,6 +604,7 @@ def _copy_top_images_locked(
             staged_dest = staging_dir / filename
             try:
                 shutil.copy2(scored.path, staged_dest)
+                _unlock_copy(staged_dest)
             except OSError as e:
                 raise RuntimeError(
                     f"Failed to copy '{scored.path}' to staging: {e}"
@@ -561,10 +733,9 @@ def _copy_top_images_locked(
 
     finally:
         # Cleanup temporary staging and backup directories
-        if staging_dir is not None and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        if backup_dir is not None and backup_dir.exists() and not preserve_backup:
-            shutil.rmtree(backup_dir, ignore_errors=True)
+        _remove_temporary_directory(staging_dir)
+        if not preserve_backup:
+            _remove_temporary_directory(backup_dir)
 
     logger.info("Copied %d images to %s", len(images), output_path)
     return len(images)

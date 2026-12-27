@@ -363,7 +363,7 @@ class TestLoadImage:
         assert cv_img is not None
 
     def test_exif_orientation_handling(self, tmp_path):
-        """Images with EXIF rotation tags should load without errors."""
+        """EXIF rotation loads; pixel positions are checked in test_image_scoring."""
         img_path = tmp_path / "rotated.jpg"
         save_test_image(img_path, exif_orientation=6)  # 6 = 90 deg CW
         pil_img, cv_img = load_image(img_path)
