@@ -13,7 +13,7 @@ import stat
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from tqdm import tqdm
@@ -66,7 +66,8 @@ def file_identity(path: Path) -> FileIdentity | None:
 @dataclass
 class _Publication:
     path: Path
-    identities: set[FileIdentity] = field(default_factory=set)
+    identity: FileIdentity | None = None
+    size: int = 0
     reserving: bool = False
 
 
@@ -83,10 +84,9 @@ def _publish_new_file(
     before the rename loses that write, so the album directory must stay under
     the caller's control while it is being updated.
     """
-    intent = _Publication(destination)
-    identity = file_identity(source)
-    if identity is not None:
-        intent.identities.add(identity)
+    intent = _Publication(
+        destination, identity=file_identity(source), size=source.lstat().st_size
+    )
     journal.append(intent)
     try:
         os.link(source, destination)
@@ -113,12 +113,11 @@ def _publish_new_file(
         journal.remove(intent)
         raise
     os.close(fd)
-    # Read back by path, because FAT drivers renumber files. Never claim a file
-    # that already has content: another program put it there.
-    reservation = file_identity(destination)
-    if reservation is None or destination.lstat().st_size:
+    # Never replace a file that already has content: another program put it
+    # there. The reservation's inode is not recorded, because the rename frees
+    # it and another program's next file may receive the same number.
+    if file_identity(destination) is None or destination.lstat().st_size:
         raise RuntimeError(f"Destination file '{destination}' changed during commit.")
-    intent.identities.add(reservation)
     os.replace(source, destination)
 
 
@@ -126,10 +125,14 @@ def _remove_publication(intent: _Publication) -> None:
     current = file_identity(intent.path)
     if current is None:
         return
-    # An interrupted reservation may not have recorded its inode, but the name
-    # was vacant when it began and an empty file holds nothing to lose.
-    unrecorded_reservation = intent.reserving and not intent.path.lstat().st_size
-    if current not in intent.identities and not unrecorded_reservation:
+    size = intent.path.lstat().st_size
+    # The name was vacant when it was reserved, and an empty file holds nothing
+    # to lose, so an interrupted reservation is safe to remove.
+    empty_reservation = intent.reserving and not size
+    # An inode number alone is not proof: if another program deleted the
+    # published file, its next file may have been given the same number.
+    published = current == intent.identity and size == intent.size
+    if not published and not empty_reservation:
         raise RuntimeError(
             f"Ownership of '{intent.path}' is uncertain; retaining recovery files."
         )

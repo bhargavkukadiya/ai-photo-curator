@@ -215,6 +215,50 @@ def test_rollback_never_deletes_a_file_another_program_put_in_place(
     assert (out / "1_old.jpg").read_bytes() == old.read_bytes()
 
 
+@pytest.mark.parametrize("reused", ["reservation", "photo"])
+def test_rollback_keeps_another_programs_file_that_reuses_our_inode(album, reused):
+    """Linux hands a freed inode number to the next new file, so it proves nothing."""
+    from photo_curator import storage
+
+    old, new, out = album
+    target = out / "1_new.jpg"
+    real_publish, real_replace = storage._publish_new_file, os.replace
+    real_identity = storage.file_identity
+    freed = {}
+    swapped = False
+
+    def replace(src, dst):
+        if Path(dst).name == target.name:
+            freed["reservation"] = real_identity(target)
+        real_replace(src, dst)
+        if Path(dst).name == target.name:
+            freed["photo"] = real_identity(target)
+
+    def publish(source, destination, journal):
+        nonlocal swapped
+        if Path(destination).name == MANIFEST and ".curator_stage_" in str(source):
+            target.unlink()
+            target.write_text("someone else's photo")
+            swapped = True
+            raise OSError(errno.EIO, "I/O error")
+        return real_publish(source, destination, journal)
+
+    def identity(path):
+        reuses = swapped and Path(path).name == target.name and target.exists()
+        return freed[reused] if reuses else real_identity(path)
+
+    with (
+        mock.patch("photo_curator.storage.os.link", side_effect=NO_LINKS),
+        mock.patch("photo_curator.storage.os.replace", side_effect=replace),
+        mock.patch("photo_curator.storage.file_identity", side_effect=identity),
+        mock.patch("photo_curator.storage._publish_new_file", side_effect=publish),
+        pytest.raises(RuntimeError, match="Recovery files preserved"),
+    ):
+        copy_top_images([scored(new)], out, overwrite=True)
+    assert target.read_text() == "someone else's photo"
+    assert (out / "1_old.jpg").read_bytes() == old.read_bytes()
+
+
 def test_interrupted_reservation_is_cleaned_up_completely(album):
     """Ctrl-C right after a name is reserved leaves an empty file that is safe to remove."""
     _, new, out = album
