@@ -11,7 +11,7 @@ import secrets
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -529,10 +529,18 @@ def _album_filename(output_path: Path, prefix: str, name: str) -> str:
     return filename
 
 
-def _remove_temporary_directory(path: Path | None) -> None:
+def _remove_temporary_directory(path: Path | None, names: Iterable[str]) -> None:
+    """Remove a staging or backup directory that may hold files called *names*."""
     if path is None:
         return
     shutil.rmtree(path, ignore_errors=True)
+    if path.exists() and not path.is_symlink():
+        # macOS lists accented names on exFAT in decomposed form but deletes
+        # them only by the form they were written in, so use the exact names.
+        for name in names:
+            with suppress(OSError):
+                (path / name).unlink()
+        shutil.rmtree(path, ignore_errors=True)
     if path.exists():
         logger.warning("Could not remove temporary directory '%s'.", path)
 
@@ -736,9 +744,9 @@ def _copy_top_images_locked(
 
     finally:
         # Cleanup temporary staging and backup directories
-        _remove_temporary_directory(staging_dir)
+        _remove_temporary_directory(staging_dir, new_manifest_entries)
         if not preserve_backup:
-            _remove_temporary_directory(backup_dir)
+            _remove_temporary_directory(backup_dir, validated_previous_entries)
 
     logger.info("Copied %d images to %s", len(images), output_path)
     return len(images)

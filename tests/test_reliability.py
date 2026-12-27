@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
+import shutil
 import signal
 import stat
 import unicodedata
@@ -300,6 +302,55 @@ def test_file_written_into_a_reserved_name_is_kept(album):
         copy_top_images([scored(new)], out, overwrite=True)
     assert (out / "1_new.jpg").read_bytes() == b"someone else's photo"
     assert (out / "1_old.jpg").read_bytes() == old.read_bytes()
+
+
+def rmtree_on_macos_exfat(path, ignore_errors=False):
+    """macOS lists accented names on exFAT in a form that it then cannot delete."""
+    for entry in Path(path).iterdir():
+        if entry.name.isascii():
+            entry.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        os.rmdir(path)
+
+
+@pytest.mark.parametrize("copy_fails", [False, True], ids=["backup", "staging"])
+def test_accented_names_leave_no_temporary_folder_on_exfat(tmp_path, copy_fails):
+    cafe = unicodedata.normalize("NFC", "caf\u00e9.jpg")
+    old = photo(tmp_path / "old" / cafe)
+    new = [photo(tmp_path / "new" / name, (1, 2, 3)) for name in (cafe, "b.jpg")]
+    out = tmp_path / "out"
+    copy_top_images([scored(old)], out)
+    before = snapshot(out)
+    real_copy = shutil.copy2
+
+    def copy(src, dst):
+        if copy_fails and Path(src).name == "b.jpg":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst)
+
+    expected = pytest.raises(RuntimeError, match="Failed to copy")
+    with (
+        mock.patch("photo_curator.storage.shutil.rmtree", side_effect=rmtree_on_macos_exfat),
+        mock.patch("photo_curator.storage.shutil.copy2", side_effect=copy),
+        expected if copy_fails else contextlib.nullcontext(),
+    ):
+        copy_top_images([scored(p) for p in new], out, overwrite=True)
+    assert [p.name for p in out.iterdir() if p.is_dir()] == []
+    if copy_fails:
+        assert snapshot(out) == before
+    else:
+        assert (out / f"1_{cafe}").read_bytes() == new[0].read_bytes()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating symlinks needs privileges")
+def test_cleanup_never_deletes_through_a_symlink(tmp_path):
+    from photo_curator.storage import _remove_temporary_directory
+
+    kept = photo(tmp_path / "elsewhere" / "1_a.jpg")
+    link = tmp_path / ".curator_backup_x"
+    link.symlink_to(kept.parent, target_is_directory=True)
+    _remove_temporary_directory(link, ["1_a.jpg"])
+    assert kept.exists()
 
 
 # --- Locked (immutable) photos ----------------------------------------------

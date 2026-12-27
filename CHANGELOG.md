@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Roll back failed commits on exFAT and FAT32 volumes. macOS changes a file's inode there on first write, so rollback disowned its own files, left truncated photos behind, and could leave a restored photo empty (its backup was kept). Publishing on filesystems without hard links also no longer needs space for a second copy of the album.
 - Skip any photo that cannot be decoded instead of ending the run: damaged HEIC and other files raised errors that were not caught. Photos with a malformed EXIF tag are now read and rotated normally.
+- Remove the temporary folder left behind on exFAT volumes on macOS when a photo has an accented name.
 - Curate to the top level of an external drive, or any directory whose parent is not writable, by placing the lock inside the album.
 - Handle photos with the macOS "Locked" flag, including protected files from FAT cards: they left hidden staging folders behind and made every later `--overwrite` fail.
 - Roll back when the CLI receives SIGTERM or SIGHUP, such as when the terminal is closed.
