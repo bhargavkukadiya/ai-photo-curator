@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-31
+
 ### Changed
 
 - **Technical scores change for photos smaller than 1024px.** Sharpness is now measured with every photo resized to the same 1024px maximum edge. Previously small photos were scored at their own size, so a thumbnail could look sharper than its original and be kept in its place by `--dedup_threshold`. Photos of 1024px and above score the same to within rounding.
@@ -17,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Shorten photo names that would exceed the filesystem limit once numbered.
 - `filter_near_duplicates()` treats `target_count=0` as "select nothing" instead of "no limit" and rejects negative counts.
 - Raise the transformers floor to 5.25.0 and filelock to 4.3.0, and refresh the lockfile to resolve 34 of 35 newly published advisories. The remaining Pillow ImageMath advisory (CVE-2026-137940) has no fixed release and does not affect Photo Curator. The refreshed TensorFlow also allows the locked emotion extra on Python 3.14; the lockfile now requires Python 3.11.5+.
+- Lock PyTorch 2.16.0 (previously 2.14.0) and pytest 9.2.0. On Linux, the locked PyTorch build moves from CUDA 13.0 to 13.2, which may need a newer NVIDIA driver.
 - CI runs Ruff and mypy, tests the source archive, audits dependencies weekly, and sets job timeouts. `scripts/audit_lock.py` fails on packages it cannot audit and on incomplete reports, and supports accepted advisories with an expiry date.
 - Rename six sample photos to match what they show, and update their scores.
 - Ship a `py.typed` marker so type checkers use the package's annotations.
@@ -24,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Roll back failed commits on exFAT and FAT32 volumes. macOS changes a file's inode there on first write, so rollback disowned its own files, left truncated photos behind, and could leave a restored photo empty (its backup was kept). Publishing on filesystems without hard links also no longer needs space for a second copy of the album.
+- Keep another program's file during rollback on filesystems without hard links. A file that replaced a published photo could receive the photo's old inode number and be deleted as if it were ours; its size must now match too.
 - Skip any photo that cannot be decoded instead of ending the run: damaged HEIC and other files raised errors that were not caught. Photos with a malformed EXIF tag are now read and rotated normally.
 - Remove the temporary folder left behind on exFAT volumes on macOS when a photo has an accented name.
 - Curate to the top level of an external drive, or any directory whose parent is not writable, by placing the lock inside the album.
@@ -125,6 +129,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Comprehensive In-Memory Test Suite**:
   - 95 unit and integration tests executing with mocked neural models in under 8 seconds.
 
-[Unreleased]: https://github.com/bhargavkukadiya/ai-photo-curator/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/bhargavkukadiya/ai-photo-curator/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/bhargavkukadiya/ai-photo-curator/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/bhargavkukadiya/ai-photo-curator/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/bhargavkukadiya/ai-photo-curator/releases/tag/v1.0.0

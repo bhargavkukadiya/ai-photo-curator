@@ -190,13 +190,15 @@ uv sync --frozen
 uv run --frozen ai-photo-curator --help
 ```
 
-For optional backends, add `--extra emotion --extra heic` to both `uv sync` and `uv run`. A pip installation uses the version constraints in `pyproject.toml`; the frozen uv commands use the exact versions in `uv.lock`, which supports Python 3.11.5 and later.
+For optional backends, add `--extra emotion --extra heic` to both `uv sync` and `uv run`. A pip installation uses the version constraints in `pyproject.toml`; the frozen uv commands use the exact versions in `uv.lock`, which supports Python 3.11.5 and later. On Linux, the locked PyTorch 2.16.0 build uses CUDA 13.2, so `--device cuda` may need a newer NVIDIA driver than 2.0.0 did.
 
 <a id="upgrading-an-existing-environment"></a>
 
 ### Upgrading an Existing Environment
 
-Photo Curator now depends on a single OpenCV package, `opencv-contrib-python-headless`, the build that DeepFace 0.0.102+ and retina-face 0.0.19+ also require. Earlier versions depended on `opencv-python`. Both packages install the same `cv2` files, so while both are present, removing either one can break `import cv2` and with it core scoring.
+**From 2.0.x**, update the checkout and repeat the install command you normally use; no migration is needed. Technical scores change for photos smaller than 1024px, so export new reports before comparing results.
+
+**From versions before 2.0.0**, follow the steps below. Photo Curator depends on a single OpenCV package, `opencv-contrib-python-headless`, the build that DeepFace 0.0.102+ and retina-face 0.0.19+ also require. Versions before 2.0.0 depended on `opencv-python`. Both packages install the same `cv2` files, so while both are present, removing either one can break `import cv2` and with it core scoring.
 
 With uv, sync with the `--extra` flags you normally use and reinstall the headless package in the same step:
 
@@ -257,14 +259,14 @@ ai-photo-curator \
   --dryrun
 ```
 
-Sample scores from [sample_scores.csv](sample_scores.csv), with selection statuses illustrating the five-photo target above. The technical scores come from the current code; the aesthetic scores were recorded with an earlier release. Scores can vary with the model, dependency versions, and hardware; the checked-in CSV contains component scores without a `Status` column.
+Sample scores from [sample_scores.csv](sample_scores.csv), with selection statuses illustrating the five-photo target above. The scores were recorded with version 2.1.0 and its locked dependencies on Apple Silicon. Scores can vary with the model, dependency versions, and hardware; the checked-in CSV contains component scores without a `Status` column.
 
 | Photo | Total Score | Technical | Aesthetic | Emotion | Status |
 |---|---|---|---|---|---|
 | `river.jpg` | **0.6832** | 0.9775 | 0.3889 | 0.0000 | `Selected` |
 | `fjord.jpg` | **0.6786** | 0.9835 | 0.3737 | 0.0000 | `Selected` |
 | `mountain.jpg` | **0.6374** | 0.9362 | 0.3387 | 0.0000 | `Selected` |
-| `forest.jpg` | **0.5715** | 0.7656 | 0.3775 | 0.0000 | `Selected` |
+| `forest.jpg` | **0.5716** | 0.7656 | 0.3775 | 0.0000 | `Selected` |
 | `waterfall.jpg` | **0.5384** | 0.7003 | 0.3765 | 0.0000 | `Selected` |
 | `castle.jpg` | **0.5073** | 0.6795 | 0.3351 | 0.0000 | `Rank_Cutoff` |
 | `flower.jpg` | **0.4944** | 0.6220 | 0.3668 | 0.0000 | `Rank_Cutoff` |
@@ -358,7 +360,7 @@ When `--preview_csv <filename>.csv` is passed, Photo Curator writes a structured
 |---|:---:|:---:|---|
 | `Path` | `str` | `photos/sunset.jpg` | Source photo path; relative or absolute according to `--input`. Formula-like paths receive a leading apostrophe, and bytes that are not valid Unicode are written as backslash escapes. |
 | `TotalScore` | `float` | `0.6786` | Normalized composite quality score `[0.0000, 1.0000]`. |
-| `Technical` | `float` | `0.9836` | Sharpness (Laplacian variance, with every photo resized to a 1024px maximum edge) + balanced exposure score. |
+| `Technical` | `float` | `0.9835` | Sharpness (Laplacian variance, with every photo resized to a 1024px maximum edge) + balanced exposure score. |
 | `Aesthetic` | `float` | `0.3737` | Rescaled CLIP cosine similarity against `--ref_text`. |
 | `Emotion` | `float` | `0.0000` | Average happiness score across detected faces `[0.0, 1.0]`. |
 | `Status` | `str` | `Selected` | Selection outcome: `Selected`, `Duplicate_Suppressed`, or `Rank_Cutoff`. |
